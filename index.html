@@ -943,7 +943,7 @@ function normalizeActivityRow(r, idx){
   const dateOnly = (r.effective_date||'').trim();
   const timeOnly = (r.effective_time||'00:00:00').trim();
   const ts = Date.parse(dateOnly+'T'+timeOnly);
-  return {orig_order:idx, ts, date:dateOnly, acct:acctName, symbol:symRaw, tick:base, qty_signed, net_cash, unit_price};
+  return {orig_order:idx, ts, date:dateOnly, acct:acctName, symbol:symRaw, tick:base, qty_signed, net_cash, unit_price, atype};
 }
 
 // FIFO lot matching, per (account, symbol). This replaces the old "wait until the whole position
@@ -982,7 +982,10 @@ function buildLegEpisodes(rawRows){
           qty: rowAbsQty, remaining: rowAbsQty,
           unitCost: rowUnitProceeds,       // negative = money paid to open
           unitPriceRaw: row.unit_price,    // preserved for credit/debit pairing on options
-          open_date: row.date, open_order: row.ts, side
+          open_date: row.date, open_order: row.ts, side,
+          // shares received by put assignment: remember the strike so the eventual sale can be
+          // charged back to the put that caused it (see attachAssignedShares)
+          assigned: (row.atype==='OptionAssign' && !OPT_RE_ACT.test(row.symbol) && side==='long') ? {strike:-rowUnitProceeds} : null
         });
       } else {
         let toMatch = rowAbsQty;
@@ -997,6 +1000,8 @@ function buildLegEpisodes(rawRows){
             net_cash: realized, entry_cash: lot.unitCost*q, n_txns: 2,
             orientation: lot.side, initial_qty: q, cur_qty: 0,
             first_unit_price: lot.unitPriceRaw,
+            closed_by_assign: row.atype==='OptionAssign' && OPT_RE_ACT.test(row.symbol),
+            assigned: lot.assigned || null,
             still_open: false
           });
           lot.remaining -= q;
@@ -1127,10 +1132,44 @@ function mergeIntoTrades(episodes){
       start_order: Math.min(a.start_order, b.start_order),
       end_date: still_open ? null : (a.end_date > b.end_date ? a.end_date : b.end_date),
       end_order: Math.max(a.end_order, b.end_order),
-      n_txns: a.n_txns + b.n_txns
+      n_txns: a.n_txns + b.n_txns,
+      assignLegs: [a,b].filter(x=>x.closed_by_assign && x.orientation==='short' && x.cp==='P')
+                       .map(x=>({strike:x.strike, date:x.end_date, shares:x.initial_qty*100}))
     });
   });
+  trades.forEach(t=>{
+    if(t.assignLegs) return;
+    t.assignLegs = (t.closed_by_assign && t.orientation==='short' && t.cp==='P')
+      ? [{strike:t.strike, date:t.end_date, shares:t.initial_qty*100}] : [];
+  });
   return trades;
+}
+
+// When a short put is assigned, the shares arrive at the strike. Selling them below the strike is
+// the loss on the PUT trade, not a standalone equity loss — otherwise the put leg shows a big win
+// (its long hedge paid off), the equity bucket shows a big loss, and the real result is hidden.
+// Same-day sale: fold the share P&L into the put trade's row. Later sale: keep a separate row
+// (dated at the sale) but file it under the put trade's sleeve, labelled as assigned shares.
+function attachAssignedShares(episodes, trades){
+  episodes.forEach(e=>{
+    if(!e.assigned || e.still_open || e.is_option){ return; }
+    const t = trades.find(x=>x.is_option && x.acct===e.acct && x.tick===e.tick && !x.still_open &&
+      (x.assignLegs||[]).some(l=>Math.abs(l.strike-e.assigned.strike)<1e-6 && l.date===e.start_date && (l.left===undefined ? l.shares : l.left) >= e.initial_qty-1e-9));
+    if(!t) return;
+    const leg = t.assignLegs.find(l=>Math.abs(l.strike-e.assigned.strike)<1e-6 && l.date===e.start_date && (l.left===undefined ? l.shares : l.left) >= e.initial_qty-1e-9);
+    leg.left = (leg.left===undefined ? leg.shares : leg.left) - e.initial_qty;
+    e.assignTarget = t;
+  });
+  episodes.forEach(e=>{
+    const t = e.assignTarget; if(!t) return;
+    if(e.end_date === t.end_date){
+      t.net_cash += e.net_cash; t.n_txns += e.n_txns; t.end_order = Math.max(t.end_order, e.end_order);
+      e.__dropped = true;
+    } else {
+      e.sleeve = t.sleeve;
+      e.legsLabel = (t.legsLabel||'put') + ' · assigned shares';
+    }
+  });
 }
 
 function bucketEpisodes(bucket){
@@ -1144,6 +1183,8 @@ function tryBuildTrades(){
   const episodes = buildLegEpisodes(activityRows);
   classifyEpisodes(episodes, allEquityRows);
   tradeEpisodes = mergeIntoTrades(episodes);
+  attachAssignedShares(episodes, tradeEpisodes);
+  tradeEpisodes = tradeEpisodes.filter(e=>!e.__dropped);
   document.getElementById('pnlSection').style.display='block';
   setupPnlFilterBar();
   renderWidthUsage();
